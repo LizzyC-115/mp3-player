@@ -28,7 +28,7 @@ import ST7789
 # ----------------------------------------------------------------------------
 # Settings
 # ----------------------------------------------------------------------------
-MUSIC_DIR     = os.path.expanduser("~/music")
+MUSIC_DIR     = os.path.expanduser("~/Music")
 AUDIO_DEVICE  = None        # e.g. "hw:0,0"; None = default ALSA device
 START_VOLUME  = 70          # percent
 VOLUME_STEP   = 5
