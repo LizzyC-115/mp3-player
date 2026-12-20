@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+# -*- coding:utf-8 -*-
+"""
+MP3 player for the Waveshare 1.3inch LCD HAT on a Pi Zero W.
+
+Controls (only the buttons that don't clash with the I2S DAC):
+    LEFT   previous track
+    RIGHT  next track
+    PRESS  play / pause
+    UP     volume up   (hold to repeat)
+    KEY3   volume down (hold to repeat)
+
+Setup:
+    sudo apt install mpg123
+    mkdir -p ~/music        # put your .mp3 files here
+Run from the folder that contains ST7789.py, config.py and Font/:
+    python3 player.py
+"""
+import os
+import time
+import logging
+import threading
+import subprocess
+
+from PIL import Image, ImageDraw, ImageFont
+import ST7789
+
+# ----------------------------------------------------------------------------
+# Settings
+# ----------------------------------------------------------------------------
+MUSIC_DIR     = os.path.expanduser("~/music")
+AUDIO_DEVICE  = None        # e.g. "hw:0,0"; None = default ALSA device
+START_VOLUME  = 70          # percent
+VOLUME_STEP   = 5
+BACKLIGHT     = 70          # percent
+HERE          = os.path.dirname(os.path.abspath(__file__))
+
+logging.basicConfig(level=logging.INFO)
+
+
+# ----------------------------------------------------------------------------
+# mpg123 wrapper (remote-control mode: we send commands, it prints status)
+# ----------------------------------------------------------------------------
+class Player:
+    def __init__(self, device=None, volume=70):
+        cmd = ["mpg123", "-R", "-b", "2048"]
+        if device:
+            cmd += ["-a", device]
+        self.proc = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, bufsize=1)
+        self.state = "stopped"      # stopped | playing | paused
+        self.elapsed = 0.0
+        self.total = 0.0
+        self.ended = False          # set when a track finishes by itself
+        self.loaded_at = 0.0
+        self.volume = volume
+        threading.Thread(target=self._reader, daemon=True).start()
+        self.set_volume(volume)
+
+    def _send(self, line):
+        try:
+            self.proc.stdin.write(line + "\n")
+            self.proc.stdin.flush()
+        except (BrokenPipeError, ValueError):
+            logging.error("mpg123 is not running")
+
+    def _reader(self):
+        for line in self.proc.stdout:
+            if line.startswith("@F"):
+                # @F <frame> <frames_left> <seconds> <seconds_left>
+                p = line.split()
+                try:
+                    self.elapsed = float(p[3])
+                    self.total = self.elapsed + float(p[4])
+                except (IndexError, ValueError):
+                    pass
+            elif line.startswith("@P"):
+                code = line.split()[1] if len(line.split()) > 1 else ""
+                if code == "2":
+                    self.state = "playing"
+                elif code == "1":
+                    self.state = "paused"
+                elif code == "0":
+                    # Ignore the stop that can arrive right after a LOAD
+                    if self.state == "playing" and time.time() - self.loaded_at > 1.0:
+                        self.ended = True
+                        self.state = "stopped"
+
+    def play(self, path):
+        self.elapsed = 0.0
+        self.total = 0.0
+        self.ended = False
+        self.loaded_at = time.time()
+        self.state = "playing"
+        self._send("LOAD " + path)
+
+    def toggle(self):
+        if self.state in ("playing", "paused"):
+            self._send("PAUSE")
+            self.state = "paused" if self.state == "playing" else "playing"
+
+    def set_volume(self, vol):
+        self.volume = max(0, min(100, vol))
+        self._send("VOLUME %d" % self.volume)
+
+    def quit(self):
+        self._send("QUIT")
+        try:
+            self.proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+
+
+# ----------------------------------------------------------------------------
+# Drawing
+# ----------------------------------------------------------------------------
+def load_font(name, size):
+    try:
+        return ImageFont.truetype(os.path.join(HERE, "Font", name), size)
+    except OSError:
+        return ImageFont.load_default()
+
+FONT_BIG   = load_font("Font01.ttf", 24)
+FONT_MED   = load_font("Font01.ttf", 18)
+FONT_SMALL = load_font("Font01.ttf", 14)
+
+
+def fit(draw, text, font, max_w):
+    """Truncate text with '...' so it fits in max_w pixels."""
+    if draw.textlength(text, font=font) <= max_w:
+        return text
+    while text and draw.textlength(text + "...", font=font) > max_w:
+        text = text[:-1]
+    return text + "..."
+
+
+def wrap2(draw, text, font, max_w):
+    """Wrap text into at most two lines (second line truncated)."""
+    words, line1 = text.split(), ""
+    for i, w in enumerate(words):
+        trial = (line1 + " " + w).strip()
+        if draw.textlength(trial, font=font) <= max_w:
+            line1 = trial
+        else:
+            rest = " ".join(words[i:])
+            if not line1:                       # single very long word
+                return [fit(draw, text, font, max_w), ""]
+            return [line1, fit(draw, rest, font, max_w)]
+    return [line1, ""]
+
+
+def fmt(sec):
+    sec = int(sec)
+    return "%d:%02d" % (sec // 60, sec % 60)
+
+
+def render(tracks, idx, player):
+    img = Image.new("RGB", (240, 240), "BLACK")
+    d = ImageDraw.Draw(img)
+
+    if not tracks:
+        d.text((10, 90), "No MP3 files found", font=FONT_MED, fill="WHITE")
+        d.text((10, 120), MUSIC_DIR, font=FONT_SMALL, fill="GRAY")
+        return img
+
+    # Header
+    d.text((10, 8), "Track %d / %d" % (idx + 1, len(tracks)), font=FONT_SMALL, fill="GRAY")
+    d.line([(10, 30), (230, 30)], fill=(60, 60, 60), width=1)
+
+    # Title (two lines)
+    title = os.path.splitext(os.path.basename(tracks[idx]))[0]
+    for n, line in enumerate(wrap2(d, title, FONT_BIG, 220)):
+        d.text((10, 42 + n * 30), line, font=FONT_BIG, fill="WHITE")
+
+    # State icon
+    cx, cy = 120, 135
+    if player.state == "playing":
+        d.polygon([(cx - 12, cy - 16), (cx - 12, cy + 16), (cx + 16, cy)], fill=(0, 255, 0))
+    elif player.state == "paused":
+        d.rectangle((cx - 14, cy - 16, cx - 4, cy + 16), fill=(255, 200, 0))
+        d.rectangle((cx + 4, cy - 16, cx + 14, cy + 16), fill=(255, 200, 0))
+    else:
+        d.rectangle((cx - 14, cy - 14, cx + 14, cy + 14), fill=(150, 150, 150))
+
+    # Progress bar
+    bx0, bx1, by = 10, 230, 175
+    d.rectangle((bx0, by, bx1, by + 8), outline=(120, 120, 120))
+    if player.total > 0:
+        frac = min(1.0, player.elapsed / player.total)
+        d.rectangle((bx0 + 1, by + 1, bx0 + 1 + int((bx1 - bx0 - 2) * frac), by + 7),
+                    fill=(0, 160, 255))
+    d.text((10, 188), fmt(player.elapsed), font=FONT_SMALL, fill="WHITE")
+    right = fmt(player.total) if player.total else "--:--"
+    d.text((230 - d.textlength(right, font=FONT_SMALL), 188), right,
+           font=FONT_SMALL, fill="WHITE")
+
+    # Volume bar
+    d.text((10, 213), "Vol", font=FONT_SMALL, fill="GRAY")
+    vx0, vx1 = 45, 230
+    d.rectangle((vx0, 217, vx1, 225), outline=(120, 120, 120))
+    d.rectangle((vx0 + 1, 218, vx0 + 1 + int((vx1 - vx0 - 2) * player.volume / 100), 224),
+                fill=(255, 160, 0))
+    return img
+
+
+# ----------------------------------------------------------------------------
+# Main
+# ----------------------------------------------------------------------------
+def find_tracks(folder):
+    found = []
+    for root, _, files in os.walk(folder):
+        for f in files:
+            if f.lower().endswith(".mp3"):
+                found.append(os.path.join(root, f))
+    return sorted(found, key=str.lower)
+
+
+def main():
+    tracks = find_tracks(MUSIC_DIR)
+    logging.info("Found %d tracks in %s", len(tracks), MUSIC_DIR)
+
+    disp = ST7789.ST7789()
+    disp.Init()
+    disp.clear()
+    disp.bl_DutyCycle(BACKLIGHT)
+
+    player = Player(AUDIO_DEVICE, START_VOLUME)
+
+    # Buttons read 1 when pressed on this HAT (see key_demo.py)
+    def is_down(attr):
+        return disp.digital_read(getattr(disp, attr)) != 0
+
+    prev_down = {}
+    last_vol_time = 0.0
+    idx = 0
+    last_shown = None
+
+    def show(force=False):
+        nonlocal last_shown
+        key = (idx, player.state, int(player.elapsed), player.volume, int(player.total))
+        if force or key != last_shown:
+            last_shown = key
+            disp.ShowImage(render(tracks, idx, player).rotate(270))
+
+    def go(new_idx):
+        nonlocal idx
+        idx = new_idx % len(tracks)
+        player.play(tracks[idx])
+
+    show(force=True)
+
+    try:
+        while True:
+            now = time.time()
+
+            # Edge-triggered buttons (one action per press)
+            for name, attr in (("left", "GPIO_KEY_LEFT_PIN"),
+                               ("right", "GPIO_KEY_RIGHT_PIN"),
+                               ("press", "GPIO_KEY_PRESS_PIN")):
+                down = is_down(attr)
+                if down and not prev_down.get(name, False) and tracks:
+                    if name == "left":
+                        go(idx - 1)
+                    elif name == "right":
+                        go(idx + 1)
+                    elif name == "press":
+                        if player.state == "stopped":
+                            go(idx)
+                        else:
+                            player.toggle()
+                prev_down[name] = down
+
+            # Volume keys repeat while held
+            if now - last_vol_time > 0.15:
+                if is_down("GPIO_KEY_UP_PIN"):
+                    player.set_volume(player.volume + VOLUME_STEP)
+                    last_vol_time = now
+                elif is_down("GPIO_KEY3_PIN"):
+                    player.set_volume(player.volume - VOLUME_STEP)
+                    last_vol_time = now
+
+            # Auto-advance when a track finishes
+            if player.ended and tracks:
+                go(idx + 1)
+
+            show()
+            time.sleep(0.03)
+
+    except KeyboardInterrupt:
+        pass
+    finally:
+        player.quit()
+        disp.module_exit()
+
+
+if __name__ == "__main__":
+    main()
