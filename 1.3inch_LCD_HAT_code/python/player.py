@@ -12,7 +12,7 @@ Controls (only the buttons that don't clash with the I2S DAC):
 
 Setup:
     sudo apt install mpg123
-    mkdir -p ~/music        # put your .mp3 files here
+    mkdir -p ~/Music        # put your .mp3 files here
 Run from the folder that contains ST7789.py, config.py and Font/:
     python3 player.py
 """
@@ -29,9 +29,9 @@ import ST7789
 # ----------------------------------------------------------------------------
 # Settings
 # ----------------------------------------------------------------------------
-MUSIC_DIR     = os.path.expanduser("~/music")
+MUSIC_DIR     = os.path.expanduser("~/Music")
 AUDIO_DEVICE  = None        # e.g. "hw:0,0"; None = default ALSA device
-START_VOLUME  = 70          # percent
+START_VOLUME  = 30          # percent
 VOLUME_STEP   = 5
 BACKLIGHT     = 70          # percent
 MIXER_CONTROL = None        # ALSA control name, e.g. "Digital"; None = auto-detect
