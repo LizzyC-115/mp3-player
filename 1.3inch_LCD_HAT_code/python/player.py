@@ -17,6 +17,7 @@ Run from the folder that contains ST7789.py, config.py and Font/:
     python3 player.py
 """
 import os
+import re
 import time
 import logging
 import threading
@@ -28,11 +29,13 @@ import ST7789
 # ----------------------------------------------------------------------------
 # Settings
 # ----------------------------------------------------------------------------
-MUSIC_DIR     = os.path.expanduser("~/Music")
+MUSIC_DIR     = os.path.expanduser("~/music")
 AUDIO_DEVICE  = None        # e.g. "hw:0,0"; None = default ALSA device
 START_VOLUME  = 70          # percent
 VOLUME_STEP   = 5
 BACKLIGHT     = 70          # percent
+MIXER_CONTROL = None        # ALSA control name, e.g. "Digital"; None = auto-detect
+MIXER_CARD    = None        # ALSA card number of the DAC; None = default card
 HERE          = os.path.dirname(os.path.abspath(__file__))
 
 logging.basicConfig(level=logging.INFO)
@@ -46,9 +49,10 @@ class Player:
         cmd = ["mpg123", "-R", "-b", "2048"]
         if device:
             cmd += ["-a", device]
+        self.log = open("/tmp/mpg123.log", "w")
         self.proc = subprocess.Popen(
             cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, text=True, bufsize=1)
+            stderr=self.log, text=True, bufsize=1)
         self.state = "stopped"      # stopped | playing | paused
         self.elapsed = 0.0
         self.total = 0.0
@@ -56,7 +60,42 @@ class Player:
         self.loaded_at = 0.0
         self.volume = volume
         threading.Thread(target=self._reader, daemon=True).start()
+
+        # Prefer the DAC's hardware volume (instant). Fall back to mpg123's
+        # software volume, which lags behind by the length of its buffer.
+        self._amixer = ["amixer"] + (["-c", str(MIXER_CARD)] if MIXER_CARD is not None else [])
+        self.mixer = self._find_mixer()
+        self._vol_event = threading.Event()
+        if self.mixer:
+            logging.info("Using ALSA mixer control '%s'", self.mixer)
+            self._send("VOLUME 100")        # no double attenuation
+            threading.Thread(target=self._volume_worker, daemon=True).start()
+        else:
+            logging.warning("No ALSA volume control found; using mpg123 software volume")
         self.set_volume(volume)
+
+    def _find_mixer(self):
+        try:
+            out = subprocess.run(self._amixer + ["scontrols"], capture_output=True,
+                                 text=True, timeout=5).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        names = re.findall(r"'([^']+)'", out)
+        if MIXER_CONTROL:
+            return MIXER_CONTROL if MIXER_CONTROL in names else None
+        for wanted in ("Digital", "PCM", "Master"):
+            if wanted in names:
+                return wanted
+        return None
+
+    def _volume_worker(self):
+        # Applies only the latest requested volume, so holding a button
+        # never queues up a pile of amixer processes.
+        while True:
+            self._vol_event.wait()
+            self._vol_event.clear()
+            subprocess.run(self._amixer + ["-q", "sset", self.mixer, "%d%%" % self.volume],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def _send(self, line):
         try:
@@ -67,6 +106,9 @@ class Player:
 
     def _reader(self):
         for line in self.proc.stdout:
+            if not line.startswith("@F"):
+                self.log.write(line)
+                self.log.flush()
             if line.startswith("@F"):
                 # @F <frame> <frames_left> <seconds> <seconds_left>
                 p = line.split()
@@ -102,7 +144,10 @@ class Player:
 
     def set_volume(self, vol):
         self.volume = max(0, min(100, vol))
-        self._send("VOLUME %d" % self.volume)
+        if self.mixer:
+            self._vol_event.set()
+        else:
+            self._send("VOLUME %d" % self.volume)
 
     def quit(self):
         self._send("QUIT")
