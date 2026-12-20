@@ -1,389 +1,430 @@
 #!/usr/bin/env python3
+# -*- coding:utf-8 -*-
+"""
+MP3 player for the Waveshare 1.3inch LCD HAT (Pi 3, 3.5mm jack). No desktop needed.
 
-# Auto run this program on boot so the MP3 GUI always appears
+NOW PLAYING screen
+    joystick up / down      volume up / down        (hold to repeat)
+    joystick left / right   rewind / fast-forward   (hold to repeat)
+    joystick press          play / pause
+    KEY1 / KEY2             previous / next song
+    KEY3                    open the song list
 
+SONG LIST screen
+    joystick up / down      move the highlight      (hold to repeat)
+    joystick press / right  play the highlighted song
+    joystick left / KEY3    back to Now Playing
+    KEY1                    shuffle on / off
+
+Setup:
+    sudo apt install mpg123
+    put .mp3 files in ~/Music
+Run from the folder with ST7789.py, config.py and Font/:
+    python3 lcd_player.py
+"""
 import os
-import queue
-import random
-import subprocess
-import threading
 import time
-import tkinter as tk
-from tkinter import ttk
+import random
+import logging
+import threading
+import subprocess
+
+from PIL import Image, ImageDraw, ImageFont
+import ST7789
+from gpiozero import DigitalInputDevice
 
 try:
-    from gpiozero import Button          # the LCD HAT's joystick and keys
+    from mutagen.easyid3 import EasyID3      # optional: real title/artist tags
 except ImportError:
-    Button = None
+    EasyID3 = None
 
-EasyID3 = None
+# ----------------------------------------------------------------------------
+# Settings
+# ----------------------------------------------------------------------------
+MUSIC_DIR     = os.path.expanduser("~/Music")
+AUDIO_DEVICE  = None        # e.g. "hw:2,0" if sound comes out of the wrong output
+START_VOLUME  = 70          # percent
+VOLUME_STEP   = 5
+SKIP_SECONDS  = 10
+BACKLIGHT     = 70          # percent
+LIST_ROWS     = 6
+ROW_H         = 28
+HERE          = os.path.dirname(os.path.abspath(__file__))
 
-MUSIC_DIR = os.path.expanduser("~/Music/")
-SKIP_SECONDS = 10
-START_VOLUME = 70                        # percent
-VOLUME_STEP = 5
-HERE = os.path.dirname(os.path.abspath(__file__))   # so icons load even when started on boot
-
-# Waveshare 1.3inch LCD HAT buttons (BCM pin numbers)
-BUTTON_PINS = {
-    "up": 6,
-    "down": 19,
-    "left": 5,
-    "right": 26,
-    "press": 13,
-    "key1": 21,
-    "key2": 20,
-    "key3": 16,
+# name -> (attribute on the display object, BCM pin)
+KEYS = {
+    "up":    ("GPIO_KEY_UP_PIN",    6),
+    "down":  ("GPIO_KEY_DOWN_PIN",  19),
+    "left":  ("GPIO_KEY_LEFT_PIN",  5),
+    "right": ("GPIO_KEY_RIGHT_PIN", 26),
+    "press": ("GPIO_KEY_PRESS_PIN", 13),
+    "key1":  ("GPIO_KEY1_PIN",      21),
+    "key2":  ("GPIO_KEY2_PIN",      20),
+    "key3":  ("GPIO_KEY3_PIN",      16),
 }
-REPEATING = {"up", "down", "left", "right"}     # keep firing while held
+REPEAT = {"up": 0.15, "down": 0.15, "left": 0.3, "right": 0.3}   # seconds between repeats
+REPEAT_DELAY = 0.4
+
+logging.basicConfig(level=logging.INFO)
 
 
 # ----------------------------------------------------------------------------
-# Songs
+# mpg123 in remote-control mode
 # ----------------------------------------------------------------------------
-def find_songs(folder):
-    found = []
-    for folder_path, _, files in os.walk(folder):
-        for name in files:
-            if name.lower().endswith(".mp3"):
-                found.append(os.path.join(folder_path, name))
-    return sorted(found, key=str.lower)
-
-
-def read_tags(path):
-    """Return (title, artist). Falls back to the file name if there are no tags."""
-    title = os.path.splitext(os.path.basename(path))[0]
-    artist = "Unknown artist"
-    if EasyID3 is not None:
-        try:
-            tags = EasyID3(path)
-            title = tags.get("title", [title])[0]
-            artist = tags.get("artist", [artist])[0]
-        except Exception:
-            pass
-    return title, artist
-
-
-# ----------------------------------------------------------------------------
-# mpg123 in remote-control mode (-R): we send text commands, it prints status
-# ----------------------------------------------------------------------------
-class Mpg123:
-    def __init__(self, events):
-        self.events = events
+class Player:
+    def __init__(self, device=None, volume=70):
+        cmd = ["mpg123", "-R"] + (["-a", device] if device else [])
+        self.log = open("/tmp/mpg123.log", "w")     # check this if there is no sound
         self.proc = subprocess.Popen(
-            ["mpg123", "-R"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, text=True, bufsize=1)
-        threading.Thread(target=self._read, daemon=True).start()
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=self.log, text=True, bufsize=1)
+        self.state = "stopped"      # stopped | playing | paused
+        self.elapsed = 0.0
+        self.total = 0.0
+        self.ended = False          # set when a song finishes by itself
+        self.loaded_at = 0.0
+        self.volume = volume
+        threading.Thread(target=self._reader, daemon=True).start()
+        self.set_volume(volume)
 
-    def send(self, command):
+    def _send(self, line):
         try:
-            self.proc.stdin.write(command + "\n")
+            self.proc.stdin.write(line + "\n")
             self.proc.stdin.flush()
         except (BrokenPipeError, ValueError, OSError):
-            pass
+            logging.error("mpg123 is not running")
 
-    def _read(self):
-        # "@P 0" = stopped/finished, "@P 1" = paused, "@P 2" = playing
+    def _reader(self):
         for line in self.proc.stdout:
+            if line.startswith("@F"):               # @F frame frames_left sec sec_left
+                p = line.split()
+                try:
+                    self.elapsed = float(p[3])
+                    self.total = self.elapsed + float(p[4])
+                except (IndexError, ValueError):
+                    pass
+                continue
+            self.log.write(line)
+            self.log.flush()
             if line.startswith("@P"):
-                parts = line.split()
-                if len(parts) > 1:
-                    self.events.put(parts[1])
+                p = line.split()
+                code = p[1] if len(p) > 1 else ""
+                if code == "2":
+                    self.state = "playing"
+                elif code == "1":
+                    self.state = "paused"
+                elif code == "0":
+                    # ignore the stop that can arrive right after a LOAD
+                    if self.state == "playing" and time.time() - self.loaded_at > 1.0:
+                        self.ended = True
+                        self.state = "stopped"
+
+    def play(self, path):
+        self.elapsed = 0.0
+        self.total = 0.0
+        self.ended = False
+        self.loaded_at = time.time()
+        self.state = "playing"
+        self._send("LOAD " + path)
+
+    def toggle(self):
+        if self.state in ("playing", "paused"):
+            self._send("PAUSE")
+            self.state = "paused" if self.state == "playing" else "playing"
+
+    def seek(self, seconds):
+        if self.state != "stopped":
+            self._send("JUMP %+ds" % seconds)
+
+    def set_volume(self, vol):
+        self.volume = max(0, min(100, vol))
+        self._send("VOLUME %d" % self.volume)
 
     def quit(self):
-        self.send("QUIT")
+        self._send("QUIT")
         try:
             self.proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
             self.proc.kill()
 
 
-songs = find_songs(MUSIC_DIR)
-events = queue.Queue()           # status messages from mpg123
-button_events = queue.Queue()    # button presses from the HAT (gpiozero thread -> Tk thread)
-player = Mpg123(events)
-
-current_index = 0
-song_loaded = False     # has a song been started yet?
-is_playing = False
-loaded_at = 0.0
-volume = START_VOLUME
-shuffle = False
-
-
 # ----------------------------------------------------------------------------
-# Actions
+# Drawing helpers
 # ----------------------------------------------------------------------------
-def start_music(index=None):
-    """
-    Because home page does not start music, this will run when we click on a song.
-    """
-    global current_index, song_loaded, is_playing, loaded_at
-    if not songs:
-        return
-    if index is not None:
-        current_index = index % len(songs)
-
-    path = songs[current_index]
-    player.send("LOAD " + path)
-    song_loaded = True
-    is_playing = True
-    loaded_at = time.time()
-
-    title, artist = read_tags(path)
-    song_title.set(title)
-    song_artist.set(artist)
-
-    song_list.selection_clear(0, tk.END)
-    song_list.selection_set(current_index)
-    song_list.see(current_index)
-    refresh_play_button()
-
-
-def play_or_pause(event=None):
-    """
-    Starts or stops music that is already playing.
-    """
-    global is_playing
-    if not song_loaded:
-        selection = song_list.curselection()
-        start_music(selection[0] if selection else 0)
-        return
-    player.send("PAUSE")            # mpg123's PAUSE command toggles
-    is_playing = not is_playing
-    refresh_play_button()
-
-
-def fast_forward(event=None):
-    """
-    Skip ahead. (mpg123's terminal key 'f' means "next track", so in remote
-    mode we use JUMP with a time offset instead.)
-    """
-    if song_loaded:
-        player.send("JUMP +%ds" % SKIP_SECONDS)
-
-
-def rewind(event=None):
-    """
-    Skip back.
-    """
-    if song_loaded:
-        player.send("JUMP -%ds" % SKIP_SECONDS)
-
-
-def next_song(event=None):
-    if not songs:
-        return
-    if not song_loaded:
-        start_music(current_index)
-        return
-    if shuffle and len(songs) > 1:
-        start_music(random.choice([i for i in range(len(songs)) if i != current_index]))
-    else:
-        start_music(current_index + 1)
-
-
-def previous_song(event=None):
-    if not songs:
-        return
-    if not song_loaded:
-        start_music(current_index)
-        return
-    start_music(current_index - 1)
-
-
-def set_volume(value):
-    global volume
-    volume = max(0, min(100, value))
-    player.send("VOLUME %d" % volume)       # mpg123's own volume, takes effect immediately
-    volume_text.set("Volume: %d%%" % volume)
-
-
-def volume_up(event=None):
-    set_volume(volume + VOLUME_STEP)
-
-
-def volume_down(event=None):
-    set_volume(volume - VOLUME_STEP)
-
-
-def toggle_shuffle(event=None):
-    global shuffle
-    shuffle = not shuffle
-    shuffle_text.set("Shuffle: on" if shuffle else "Shuffle: off")
-
-
-def on_song_chosen(event=None):
-    selection = song_list.curselection()
-    if selection:
-        start_music(selection[0])
-
-
-def refresh_play_button():
-    icon = pause_icon if is_playing else play_icon
-    if icon:
-        play_pause_button.configure(image=icon)
-    else:
-        play_pause_button.configure(text="Pause" if is_playing else "Play")
-
-
-def poll_player():
-    """Check mpg123's status messages a few times a second (keeps Tk thread-safe)."""
-    global is_playing
+def load_font(name, size):
     try:
-        while True:
-            code = events.get_nowait()
-            if code == "2":
-                is_playing = True
-            elif code == "1":
-                is_playing = False
-            elif code == "0" and song_loaded and time.time() - loaded_at > 1.0:
-                next_song()           # the song finished by itself
+        return ImageFont.truetype(os.path.join(HERE, "Font", name), size)
+    except OSError:
+        return ImageFont.load_default()
+
+FONT_BIG   = load_font("Font01.ttf", 24)
+FONT_MED   = load_font("Font01.ttf", 18)
+FONT_SMALL = load_font("Font01.ttf", 14)
+
+
+def fit(draw, text, font, max_w):
+    if draw.textlength(text, font=font) <= max_w:
+        return text
+    while text and draw.textlength(text + "...", font=font) > max_w:
+        text = text[:-1]
+    return text + "..."
+
+
+def wrap2(draw, text, font, max_w):
+    words, line1 = text.split(), ""
+    for i, w in enumerate(words):
+        trial = (line1 + " " + w).strip()
+        if draw.textlength(trial, font=font) <= max_w:
+            line1 = trial
+        else:
+            if not line1:
+                return [fit(draw, text, font, max_w), ""]
+            return [line1, fit(draw, " ".join(words[i:]), font, max_w)]
+    return [line1, ""]
+
+
+def fmt(sec):
+    sec = int(sec)
+    return "%d:%02d" % (sec // 60, sec % 60)
+
+
+# ----------------------------------------------------------------------------
+# App: state, button actions and the two screens
+# ----------------------------------------------------------------------------
+class App:
+    def __init__(self, tracks, player):
+        self.tracks = tracks
+        self.player = player
+        self.idx = 0            # song loaded / last played
+        self.cursor = 0         # highlight in the song list
+        self.view = "now"       # "now" | "list"
+        self.shuffle = False
+        self.tag_cache = {}
+        self.last_shown = None
+
+    # ---- songs -------------------------------------------------------------
+    def name_of(self, i):
+        return os.path.splitext(os.path.basename(self.tracks[i]))[0]
+
+    def tags(self, i):
+        if i not in self.tag_cache:
+            title, artist = self.name_of(i), ""
+            if EasyID3 is not None:
+                try:
+                    t = EasyID3(self.tracks[i])
+                    title = t.get("title", [title])[0]
+                    artist = t.get("artist", [""])[0]
+                except Exception:
+                    pass
+            self.tag_cache[i] = (title, artist)
+        return self.tag_cache[i]
+
+    def play_index(self, i):
+        self.idx = i % len(self.tracks)
+        self.cursor = self.idx
+        self.player.play(self.tracks[self.idx])
+
+    def next_song(self):
+        if self.player.state == "stopped" and self.player.elapsed == 0:
+            self.play_index(self.idx)
+        elif self.shuffle and len(self.tracks) > 1:
+            self.play_index(random.choice([i for i in range(len(self.tracks)) if i != self.idx]))
+        else:
+            self.play_index(self.idx + 1)
+
+    def previous_song(self):
+        if self.player.state == "stopped" and self.player.elapsed == 0:
+            self.play_index(self.idx)
+        else:
+            self.play_index(self.idx - 1)
+
+    def play_pause(self):
+        if self.player.state == "stopped":
+            self.play_index(self.idx)
+        else:
+            self.player.toggle()
+
+    # ---- buttons -----------------------------------------------------------
+    def handle(self, name):
+        if not self.tracks:
+            return
+        p = self.player
+        if self.view == "now":
+            if name == "up":      p.set_volume(p.volume + VOLUME_STEP)
+            elif name == "down":  p.set_volume(p.volume - VOLUME_STEP)
+            elif name == "left":  p.seek(-SKIP_SECONDS)
+            elif name == "right": p.seek(SKIP_SECONDS)
+            elif name == "press": self.play_pause()
+            elif name == "key1":  self.previous_song()
+            elif name == "key2":  self.next_song()
+            elif name == "key3":
+                self.cursor = self.idx
+                self.view = "list"
+        else:
+            if name == "up":      self.cursor = max(0, self.cursor - 1)
+            elif name == "down":  self.cursor = min(len(self.tracks) - 1, self.cursor + 1)
+            elif name in ("press", "right"):
+                self.play_index(self.cursor)
+                self.view = "now"
+            elif name in ("left", "key3"):
+                self.view = "now"
+            elif name == "key1":
+                self.shuffle = not self.shuffle
+
+    # ---- screens -----------------------------------------------------------
+    def render(self):
+        img = Image.new("RGB", (240, 240), "BLACK")
+        d = ImageDraw.Draw(img)
+        if not self.tracks:
+            d.text((10, 90), "No MP3 files found", font=FONT_MED, fill="WHITE")
+            d.text((10, 120), fit(d, MUSIC_DIR, FONT_SMALL, 220), font=FONT_SMALL, fill="GRAY")
+            return img
+        if self.view == "list":
+            self.render_list(d)
+        else:
+            self.render_now(d)
+        return img
+
+    def header(self, d, left):
+        d.text((10, 8), left, font=FONT_SMALL, fill="GRAY")
+        if self.shuffle:
+            d.text((230 - d.textlength("Shuffle", font=FONT_SMALL), 8), "Shuffle",
+                   font=FONT_SMALL, fill=(255, 160, 0))
+        d.line([(10, 30), (230, 30)], fill=(60, 60, 60), width=1)
+
+    def render_now(self, d):
+        p = self.player
+        self.header(d, "Track %d / %d" % (self.idx + 1, len(self.tracks)))
+
+        title, artist = self.tags(self.idx)
+        for n, line in enumerate(wrap2(d, title, FONT_BIG, 220)):
+            d.text((10, 38 + n * 28), line, font=FONT_BIG, fill="WHITE")
+        if artist:
+            d.text((10, 98), fit(d, artist, FONT_SMALL, 220), font=FONT_SMALL, fill="GRAY")
+
+        cx, cy = 120, 140
+        if p.state == "playing":
+            d.polygon([(cx - 12, cy - 16), (cx - 12, cy + 16), (cx + 16, cy)], fill=(0, 255, 0))
+        elif p.state == "paused":
+            d.rectangle((cx - 14, cy - 16, cx - 4, cy + 16), fill=(255, 200, 0))
+            d.rectangle((cx + 4, cy - 16, cx + 14, cy + 16), fill=(255, 200, 0))
+        else:
+            d.rectangle((cx - 14, cy - 14, cx + 14, cy + 14), fill=(150, 150, 150))
+
+        bx0, bx1, by = 10, 230, 176
+        d.rectangle((bx0, by, bx1, by + 8), outline=(120, 120, 120))
+        if p.total > 0:
+            frac = min(1.0, p.elapsed / p.total)
+            d.rectangle((bx0 + 1, by + 1, bx0 + 1 + int((bx1 - bx0 - 2) * frac), by + 7),
+                        fill=(0, 160, 255))
+        d.text((10, 189), fmt(p.elapsed), font=FONT_SMALL, fill="WHITE")
+        right = fmt(p.total) if p.total else "--:--"
+        d.text((230 - d.textlength(right, font=FONT_SMALL), 189), right,
+               font=FONT_SMALL, fill="WHITE")
+
+        d.text((10, 214), "Vol", font=FONT_SMALL, fill="GRAY")
+        vx0, vx1 = 45, 230
+        d.rectangle((vx0, 218, vx1, 226), outline=(120, 120, 120))
+        d.rectangle((vx0 + 1, 219, vx0 + 1 + int((vx1 - vx0 - 2) * p.volume / 100), 225),
+                    fill=(255, 160, 0))
+
+    def render_list(self, d):
+        self.header(d, "Songs")
+        first = max(0, min(self.cursor - LIST_ROWS // 2, len(self.tracks) - LIST_ROWS))
+        for row in range(LIST_ROWS):
+            i = first + row
+            if i >= len(self.tracks):
+                break
+            y = 36 + row * ROW_H
+            if i == self.cursor:
+                d.rectangle((6, y, 234, y + ROW_H - 3), fill=(0, 70, 140))
+            playing = (i == self.idx and self.player.state != "stopped")
+            label = ("> " if playing else "") + self.name_of(i)
+            d.text((12, y + 3), fit(d, label, FONT_MED, 216), font=FONT_MED,
+                   fill=(0, 255, 0) if playing else "WHITE")
+        d.text((10, 220), "OK:play  KEY1:shuffle  KEY3:back", font=FONT_SMALL, fill="GRAY")
+
+    def show(self, disp):
+        p = self.player
+        key = (self.view, self.idx, self.cursor, p.state, int(p.elapsed),
+               int(p.total), p.volume, self.shuffle)
+        if key != self.last_shown:
+            self.last_shown = key
+            disp.ShowImage(self.render().rotate(270))
+
+
+# ----------------------------------------------------------------------------
+# Main
+# ----------------------------------------------------------------------------
+def find_tracks(folder):
+    found = []
+    for root, _, files in os.walk(folder):
+        for f in files:
+            if f.lower().endswith(".mp3"):
+                found.append(os.path.join(root, f))
+    return sorted(found, key=str.lower)
+
+
+def open_keys(disp):
+    """Use the key objects config.py made; open any it left out ourselves
+    (e.g. if the DAC-era config.py disabled GPIO19/21)."""
+    keys, own = {}, []
+    for name, (attr, pin) in KEYS.items():
+        dev = getattr(disp, attr, None)
+        if dev is None:
+            try:
+                dev = DigitalInputDevice(pin, pull_up=True, active_state=None)
+                own.append(dev)
+            except Exception as e:
+                logging.warning("Button %s (GPIO%d) unavailable: %s", name, pin, e)
                 continue
-            refresh_play_button()
-    except queue.Empty:
-        pass
-    root.after(200, poll_player)
+        keys[name] = dev
+    return keys, own
 
 
-# ----------------------------------------------------------------------------
-# LCD HAT buttons
-#   joystick up/down    volume up / down      (hold to repeat)
-#   joystick left/right rewind / fast-forward (hold to repeat)
-#   joystick press      play / pause
-#   KEY1 / KEY2         previous / next song
-#   KEY3                shuffle on / off
-# ----------------------------------------------------------------------------
-ACTIONS = {
-    "up": volume_up,
-    "down": volume_down,
-    "left": rewind,
-    "right": fast_forward,
-    "press": play_or_pause,
-    "key1": previous_song,
-    "key2": next_song,
-    "key3": toggle_shuffle,
-}
+def main():
+    tracks = find_tracks(MUSIC_DIR)
+    logging.info("Found %d tracks in %s", len(tracks), MUSIC_DIR)
 
+    disp = ST7789.ST7789()
+    disp.Init()
+    disp.clear()
+    disp.bl_DutyCycle(BACKLIGHT)
 
-def setup_buttons():
-    """gpiozero calls back on its own thread, so we only queue the name here and
-    let poll_buttons() do the real work on the Tk thread."""
-    buttons = []
-    if Button is None:
-        print("gpiozero not installed: HAT buttons disabled (keyboard still works)")
-        return buttons
-    for name, pin in BUTTON_PINS.items():
-        try:
-            repeat = name in REPEATING
-            button = Button(pin, pull_up=True, bounce_time=0.05,
-                            hold_time=0.3, hold_repeat=repeat)
-        except Exception as error:
-            print("Button %s (GPIO%d) unavailable: %s" % (name, pin, error))
-            continue
-        button.when_pressed = lambda n=name: button_events.put(n)
-        if repeat:
-            button.when_held = lambda n=name: button_events.put(n)
-        buttons.append(button)
-    return buttons
+    player = Player(AUDIO_DEVICE, START_VOLUME)
+    app = App(tracks, player)
+    keys, own_keys = open_keys(disp)
 
-
-def poll_buttons():
+    held = {}       # name -> [pressed_at, last_fired]
     try:
         while True:
-            ACTIONS[button_events.get_nowait()]()
-    except queue.Empty:
+            now = time.time()
+            for name, dev in keys.items():
+                if dev.value != 0:                      # pressed reads 1 on this HAT
+                    if name not in held:
+                        held[name] = [now, now]
+                        app.handle(name)
+                    elif (name in REPEAT and now - held[name][0] > REPEAT_DELAY
+                          and now - held[name][1] > REPEAT[name]):
+                        held[name][1] = now
+                        app.handle(name)
+                else:
+                    held.pop(name, None)
+
+            if player.ended and tracks:
+                player.ended = False
+                app.next_song()
+
+            app.show(disp)
+            time.sleep(0.03)
+    except KeyboardInterrupt:
         pass
-    root.after(50, poll_buttons)
+    finally:
+        player.quit()
+        for dev in own_keys:
+            dev.close()
+        disp.module_exit()
 
 
-def on_close():
-    for button in hat_buttons:
-        button.close()
-    player.quit()
-    root.destroy()
-
-
-# ----------------------------------------------------------------------------
-# Window
-# ----------------------------------------------------------------------------
-root = tk.Tk()
-root.title("Lizzy's MP3 Player")
-
-mainframe = ttk.Frame(root, padding=(3, 3, 12, 12))
-mainframe.grid(column=0, row=0, sticky=(tk.N, tk.W, tk.E, tk.S))
-
-song_title = tk.StringVar(value="Song Title")
-song_artist = tk.StringVar(value="Song Artist")
-volume_text = tk.StringVar(value="Volume: %d%%" % START_VOLUME)
-shuffle_text = tk.StringVar(value="Shuffle: off")
-
-
-def load_icon(name):
-    """Returns the icon, or None if the file is missing (the button then shows text)."""
-    try:
-        return tk.PhotoImage(file=os.path.join(HERE, "icons", name))
-    except tk.TclError:
-        return None
-
-
-fast_forward_icon = load_icon("fast-forward.png")
-rewind_icon = load_icon("rewind-button.png")
-pause_icon = load_icon("pause.png")
-play_icon = load_icon("play.png")        # you need to add this one
-
-# takefocus=False stops the Space key from also "clicking" a focused button
-ttk.Button(mainframe, image=fast_forward_icon, text=">>", command=fast_forward,
-           takefocus=False).grid(column=3, row=3, sticky=tk.W)
-play_pause_button = ttk.Button(mainframe, image=play_icon, text="Play",
-                               command=play_or_pause, takefocus=False)
-play_pause_button.grid(column=2, row=3)
-ttk.Button(mainframe, image=rewind_icon, text="<<", command=rewind,
-           takefocus=False).grid(column=1, row=3, sticky=tk.E)
-
-ttk.Label(mainframe, textvariable=song_title).grid(column=2, row=1, sticky=tk.W)
-ttk.Label(mainframe, textvariable=song_artist).grid(column=2, row=2, sticky=tk.W)
-
-# Home page: list of songs. Double-click (or Enter) starts one.
-song_list = tk.Listbox(mainframe, height=8, activestyle="none", exportselection=False)
-song_list.grid(column=1, row=4, columnspan=3, sticky=(tk.N, tk.W, tk.E, tk.S))
-scrollbar = ttk.Scrollbar(mainframe, orient="vertical", command=song_list.yview)
-scrollbar.grid(column=4, row=4, sticky=(tk.N, tk.S))
-song_list.configure(yscrollcommand=scrollbar.set)
-
-for path in songs:
-    song_list.insert(tk.END, read_tags(path)[0])
-if not songs:
-    song_list.insert(tk.END, "No MP3 files found in " + MUSIC_DIR)
-song_list.bind("<Double-Button-1>", on_song_chosen)
-song_list.bind("<Return>", on_song_chosen)
-
-ttk.Label(mainframe, textvariable=volume_text).grid(column=1, row=5, columnspan=2, sticky=tk.W)
-ttk.Label(mainframe, textvariable=shuffle_text).grid(column=3, row=5, sticky=tk.W)
-
-root.columnconfigure(0, weight=1)
-root.rowconfigure(0, weight=1)
-mainframe.columnconfigure(2, weight=1)
-mainframe.rowconfigure(4, weight=1)
-for child in mainframe.winfo_children():
-    child.grid_configure(padx=5, pady=5)
-
-# Keyboard shortcuts (the buttons above do the same on the HAT)
-root.bind("<space>", play_or_pause)
-root.bind("<Right>", fast_forward)
-root.bind("<Left>", rewind)
-root.bind("n", next_song)
-root.bind("p", previous_song)
-root.bind("s", toggle_shuffle)
-root.bind("<plus>", volume_up)
-root.bind("<equal>", volume_up)
-root.bind("<minus>", volume_down)
-root.protocol("WM_DELETE_WINDOW", on_close)
-
-hat_buttons = setup_buttons()
-set_volume(START_VOLUME)
-refresh_play_button()
-poll_player()
-poll_buttons()
-root.mainloop()
+if __name__ == "__main__":
+    main()
