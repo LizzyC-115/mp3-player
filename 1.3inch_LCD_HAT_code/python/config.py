@@ -6,7 +6,7 @@
 # *----------------
 # * | This version:   V1.0
 # * | Date        :   2019-06-21
-# * | Info        :   
+# * | Info        :   Modified: GPIO19/20/21 keys made optional for I2S DAC use
 # ******************************************************************************
 # Permission is hereby granted, free of charge, to any person obtaining a copy
 # of this software and associated documnetation files (the "Software"), to deal
@@ -38,13 +38,13 @@ from gpiozero import *
 
 #GPIO define
 KEY_UP_PIN     = 6 
-KEY_DOWN_PIN   = 19
+KEY_DOWN_PIN   = 19   # I2S LRCLK  -> used by the DAC, disabled below
 KEY_LEFT_PIN   = 5
 KEY_RIGHT_PIN  = 26
 KEY_PRESS_PIN  = 13
 
-KEY1_PIN       = 21
-KEY2_PIN       = 20
+KEY1_PIN       = 21   # I2S DOUT   -> used by the DAC, disabled below
+KEY2_PIN       = 20   # I2S DIN    -> not needed for playback, tried optionally
 KEY3_PIN       = 16
 
 class RaspberryPi:
@@ -66,16 +66,20 @@ class RaspberryPi:
         # sudo vi /boot/config.txt
         # gpio=6,19,5,26,13,21,20,16=pu
 
+        # Keys that do not conflict with the I2S DAC
         self.GPIO_KEY_UP_PIN     = self.gpio_mode(KEY_UP_PIN,self.INPUT,True,None)
-        self.GPIO_KEY_DOWN_PIN   = self.gpio_mode(KEY_DOWN_PIN,self.INPUT,True,None)
         self.GPIO_KEY_LEFT_PIN   = self.gpio_mode(KEY_LEFT_PIN,self.INPUT,True,None)
         self.GPIO_KEY_RIGHT_PIN  = self.gpio_mode(KEY_RIGHT_PIN,self.INPUT,True,None)
         self.GPIO_KEY_PRESS_PIN  = self.gpio_mode(KEY_PRESS_PIN,self.INPUT,True,None)
-
-        self.GPIO_KEY1_PIN       = self.gpio_mode(KEY1_PIN,self.INPUT,True,None)
-        self.GPIO_KEY2_PIN       = self.gpio_mode(KEY2_PIN,self.INPUT,True,None)
         self.GPIO_KEY3_PIN       = self.gpio_mode(KEY3_PIN,self.INPUT,True,None)
 
+        # GPIO19 (down) and GPIO21 (KEY1) belong to the DAC: always disabled.
+        # digital_read() returns 0 ("not pressed") for these.
+        self.GPIO_KEY_DOWN_PIN   = None
+        self.GPIO_KEY1_PIN       = None
+
+        # GPIO20 (KEY2) is I2S data-in: try it, skip quietly if it's taken
+        self.GPIO_KEY2_PIN       = self.gpio_mode_optional(KEY2_PIN,self.INPUT,True,None)
 
         #Initialize SPI
         self.SPI = spi
@@ -89,6 +93,14 @@ class RaspberryPi:
         else:
             return DigitalInputDevice(Pin,pull_up=pull_up,active_state=active_state)
 
+    def gpio_mode_optional(self,Pin,Mode,pull_up = None,active_state = True):
+        """Like gpio_mode, but returns None instead of raising if the pin is unavailable."""
+        try:
+            return self.gpio_mode(Pin,Mode,pull_up,active_state)
+        except Exception as e:
+            logging.warning("GPIO%s unavailable, skipping: %s", Pin, e)
+            return None
+
     def digital_write(self, Pin, value):
         if value:
             Pin.on()
@@ -96,6 +108,8 @@ class RaspberryPi:
             Pin.off()
 
     def digital_read(self, Pin):
+        if Pin is None:
+            return 0   # disabled key: always "not pressed"
         return Pin.value
 
     def delay_ms(self, delaytime):
