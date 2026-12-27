@@ -30,7 +30,7 @@ import ST7789
 # Settings
 # ----------------------------------------------------------------------------
 MUSIC_DIR     = os.path.expanduser("~/Music")
-AUDIO_DEVICE  = None        # e.g. "hw:0,0"; None = default ALSA device
+AUDIO_DEVICE  = "plughw:CARD=Headphones,DEV=0"
 START_VOLUME  = 30          # percent
 VOLUME_STEP   = 5
 BACKLIGHT     = 70          # percent
@@ -46,7 +46,7 @@ logging.basicConfig(level=logging.INFO)
 # ----------------------------------------------------------------------------
 class Player:
     def __init__(self, device=None, volume=70):
-        cmd = ["mpg123", "-o", "alsa", "-R", "-b", "2048"]
+        cmd = ["mpg123", "-o", "alsa", "-R"]
         if device:
             cmd += ["-a", device]
         self.log = open("/tmp/mpg123.log", "w")
