@@ -46,7 +46,7 @@ logging.basicConfig(level=logging.INFO)
 # ----------------------------------------------------------------------------
 class Player:
     def __init__(self, device=None, volume=70):
-        cmd = ["mpg123", "-R", "-b", "2048"]
+        cmd = ["mpg123", "-o", "alsa", "-R", "-b", "2048"]
         if device:
             cmd += ["-a", device]
         self.log = open("/tmp/mpg123.log", "w")
