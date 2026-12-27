@@ -262,6 +262,8 @@ def find_tracks(folder):
 
 
 def main():
+    import random
+
     tracks = find_tracks(MUSIC_DIR)
     logging.info("Found %d tracks in %s", len(tracks), MUSIC_DIR)
 
@@ -272,7 +274,15 @@ def main():
 
     player = Player(AUDIO_DEVICE, START_VOLUME)
 
-    # Buttons read 1 when pressed on this HAT (see key_demo.py)
+    buttons = {
+        "left":  "GPIO_KEY_LEFT_PIN",
+        "right": "GPIO_KEY_RIGHT_PIN",
+        "press": "GPIO_KEY_PRESS_PIN",
+        "key1":  "GPIO_KEY1_PIN",
+        "key2":  "GPIO_KEY2_PIN",
+        "key3":  "GPIO_KEY3_PIN",
+    }
+
     def is_down(attr):
         return disp.digital_read(getattr(disp, attr)) != 0
 
@@ -280,18 +290,39 @@ def main():
     last_vol_time = 0.0
     idx = 0
     last_shown = None
+    shuffle = False
+    repeat = False
+    screen_on = True
 
     def show(force=False):
         nonlocal last_shown
-        key = (idx, player.state, int(player.elapsed), player.volume, int(player.total))
+        key = (idx, player.state, int(player.elapsed), player.volume,
+               int(player.total), shuffle, repeat)
         if force or key != last_shown:
             last_shown = key
-            disp.ShowImage(render(tracks, idx, player).rotate(270))
+            img = render(tracks, idx, player)
+            d = ImageDraw.Draw(img)
+            if shuffle:
+                d.text((140, 8), "SHUF", font=FONT_SMALL, fill=(0, 255, 0))
+            if repeat:
+                d.text((195, 8), "RPT", font=FONT_SMALL, fill=(0, 160, 255))
+            disp.ShowImage(img.rotate(270))
 
     def go(new_idx):
         nonlocal idx
         idx = new_idx % len(tracks)
         player.play(tracks[idx])
+
+    def toggle_shuffle():
+        nonlocal shuffle, idx
+        shuffle = not shuffle
+        if tracks:
+            current = tracks[idx]
+            if shuffle:
+                random.shuffle(tracks)
+            else:
+                tracks.sort(key=str.lower)
+            idx = tracks.index(current)
 
     show(force=True)
 
@@ -299,35 +330,39 @@ def main():
         while True:
             now = time.time()
 
-            # Edge-triggered buttons (one action per press)
-            for name, attr in (("left", "GPIO_KEY_LEFT_PIN"),
-                               ("right", "GPIO_KEY_RIGHT_PIN"),
-                               ("press", "GPIO_KEY_PRESS_PIN")):
+            # One action per press
+            for name, attr in buttons.items():
                 down = is_down(attr)
-                if down and not prev_down.get(name, False) and tracks:
-                    if name == "left":
+                if down and not prev_down.get(name, False):
+                    if name == "left" and tracks:
                         go(idx - 1)
-                    elif name == "right":
+                    elif name == "right" and tracks:
                         go(idx + 1)
-                    elif name == "press":
+                    elif name == "press" and tracks:
                         if player.state == "stopped":
                             go(idx)
                         else:
                             player.toggle()
+                    elif name == "key1":
+                        toggle_shuffle()
+                    elif name == "key2":
+                        repeat = not repeat
+                    elif name == "key3":
+                        screen_on = not screen_on
+                        disp.bl_DutyCycle(BACKLIGHT if screen_on else 0)
                 prev_down[name] = down
 
-            # Volume keys repeat while held
+            # Volume repeats while held
             if now - last_vol_time > 0.15:
                 if is_down("GPIO_KEY_UP_PIN"):
                     player.set_volume(player.volume + VOLUME_STEP)
                     last_vol_time = now
-                elif is_down("GPIO_KEY3_PIN"):
+                elif is_down("GPIO_KEY_DOWN_PIN"):
                     player.set_volume(player.volume - VOLUME_STEP)
                     last_vol_time = now
 
-            # Auto-advance when a track finishes
             if player.ended and tracks:
-                go(idx + 1)
+                go(idx if repeat else idx + 1)
 
             show()
             time.sleep(0.03)
