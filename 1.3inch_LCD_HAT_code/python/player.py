@@ -40,6 +40,7 @@ BACKLIGHT     = 70          # percent
 LONG_PRESS    = 0.8         # seconds that count as a long press
 SEEK_STEP     = 10          # seconds to rewind / fast-forward
 LIST_ROWS     = 8           # songs shown per page
+SCROLL_SPEED  = 40          # title scroll speed, pixels per second
 MIXER_CONTROL = None        # ALSA control name; None = auto-detect
 MIXER_CARD    = None        # ALSA card number; None = default card
 HERE          = os.path.dirname(os.path.abspath(__file__))
@@ -236,6 +237,15 @@ def title_of(path):
     return os.path.splitext(os.path.basename(path))[0]
 
 
+def scroll_offset(title, elapsed):
+    """How far a long title has scrolled; 0 if it fits on screen."""
+    width = FONT_BIG.getlength(title)
+    if width <= 220:
+        return 0
+    # Wait 1.5 s at the start, then loop with a 50 px gap
+    return int(max(0, elapsed - 1.5) * SCROLL_SPEED) % int(width + 50)
+
+
 def render(tracks, idx, player):
     img = Image.new("RGB", (240, 240), "BLACK")
     d = ImageDraw.Draw(img)
@@ -249,9 +259,13 @@ def render(tracks, idx, player):
     d.text((10, 8), "Track %d / %d" % (idx + 1, len(tracks)), font=FONT_SMALL, fill="GRAY")
     d.line([(10, 30), (230, 30)], fill=(60, 60, 60), width=1)
 
-    # Title (two lines)
-    for n, line in enumerate(wrap2(d, title_of(tracks[idx]), FONT_BIG, 220)):
-        d.text((10, 42 + n * 30), line, font=FONT_BIG, fill="WHITE")
+    # Title (scrolls if too long)
+    title = title_of(tracks[idx])
+    width = FONT_BIG.getlength(title)
+    x = 10 - scroll_offset(title, player.elapsed)
+    d.text((x, 55), title, font=FONT_BIG, fill="WHITE")
+    if width > 220:
+        d.text((x + int(width + 50), 55), title, font=FONT_BIG, fill="WHITE")
 
     # State icon
     cx, cy = 120, 135
@@ -352,8 +366,9 @@ def main():
         if browsing:
             key = ("list", sel, idx)
         else:
+            scroll = scroll_offset(title_of(tracks[idx]), player.elapsed) if tracks else 0
             key = (idx, player.state, int(player.elapsed), player.volume,
-                   int(player.total), shuffle, repeat)
+                   int(player.total), shuffle, repeat, scroll)
         if force or key != last_shown:
             last_shown = key
             if browsing:
@@ -364,7 +379,7 @@ def main():
                 if shuffle:
                     d.text((140, 8), "SHUF", font=FONT_SMALL, fill=(0, 255, 0))
                 if repeat:
-                    d.text((195, 8), "RPT", font=FONT_SMALL, fill=(0, 160, 255))
+                    d.text((195, 8), "LOOP", font=FONT_SMALL, fill=(0, 160, 255))
             disp.ShowImage(img.rotate(270))
 
     def go(new_idx):
