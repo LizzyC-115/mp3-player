@@ -481,10 +481,14 @@ def main():
                     last_vol_time = now
 
             if player.ended and tracks:
-                go(idx if repeat else idx + 1)
+                player.ended = False
 
-            show()
-            time.sleep(0.03)
+                if repeat:
+                    go(idx)
+                else:
+                    go(idx + 1)
+                    show()
+                    time.sleep(0.03)
 
     except KeyboardInterrupt:
         pass
