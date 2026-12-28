@@ -4,7 +4,8 @@
 MP3 player for the Waveshare 1.3inch LCD HAT.
 
 Controls:
-    LEFT / RIGHT   previous / next track
+    LEFT / RIGHT   short: rewind / fast-forward
+                   long:  previous / next track
     PRESS          play / pause
     UP / DOWN      volume (hold to repeat)
     KEY1           shuffle on / off
@@ -36,7 +37,8 @@ AUDIO_DEVICE  = "plughw:CARD=Headphones,DEV=0"
 START_VOLUME  = 30          # percent
 VOLUME_STEP   = 5
 BACKLIGHT     = 70          # percent
-LONG_PRESS    = 0.8         # seconds to hold KEY3 to open the song list
+LONG_PRESS    = 0.8         # seconds that count as a long press
+SEEK_STEP     = 10          # seconds to rewind / fast-forward
 LIST_ROWS     = 8           # songs shown per page
 MIXER_CONTROL = None        # ALSA control name; None = auto-detect
 MIXER_CARD    = None        # ALSA card number; None = default card
@@ -143,6 +145,13 @@ class Player:
         if self.state in ("playing", "paused"):
             self._send("PAUSE")
             self.state = "paused" if self.state == "playing" else "playing"
+
+    def seek(self, seconds):
+        if self.state in ("playing", "paused"):
+            self._send("JUMP %+ds" % seconds)
+            self.elapsed = max(0.0, self.elapsed + seconds)
+            if self.total:
+                self.elapsed = min(self.elapsed, self.total)
 
     def set_volume(self, vol):
         self.volume = max(0, min(100, vol))
@@ -294,8 +303,6 @@ def main():
     player = Player(AUDIO_DEVICE, START_VOLUME)
 
     buttons = {
-        "left":  "GPIO_KEY_LEFT_PIN",
-        "right": "GPIO_KEY_RIGHT_PIN",
         "press": "GPIO_KEY_PRESS_PIN",
         "key1":  "GPIO_KEY1_PIN",
         "key2":  "GPIO_KEY2_PIN",
@@ -315,6 +322,9 @@ def main():
     sel = 0                 # highlighted song in the list
     key3_since = None       # when KEY3 was pressed down
     key3_long = False       # long press already handled
+    # Left/Right: pin, direction, was down, time pressed (None = nothing pending)
+    sides = [["GPIO_KEY_LEFT_PIN", -1, False, None],
+             ["GPIO_KEY_RIGHT_PIN", 1, False, None]]
 
     def show(force=False):
         nonlocal last_shown
@@ -371,14 +381,6 @@ def main():
                         if name == "press":
                             go(sel)
                             browsing = False
-                        elif name == "left":
-                            sel = max(0, sel - LIST_ROWS)
-                        elif name == "right":
-                            sel = min(len(tracks) - 1, sel + LIST_ROWS)
-                    elif name == "left" and tracks:
-                        go(idx - 1)
-                    elif name == "right" and tracks:
-                        go(idx + 1)
                     elif name == "press" and tracks:
                         if player.state == "stopped":
                             go(idx)
@@ -389,6 +391,25 @@ def main():
                     elif name == "key2":
                         repeat = not repeat
                 prev_down[name] = down
+
+            # Left/Right: short = seek, long = change track (page in the list)
+            for side in sides:
+                attr, direction, was_down, since = side
+                down = is_down(attr)
+                if down and not was_down:
+                    if browsing:
+                        sel = max(0, min(len(tracks) - 1, sel + direction * LIST_ROWS))
+                    else:
+                        since = now
+                elif down and since is not None and now - since >= LONG_PRESS:
+                    if tracks and not browsing:
+                        go(idx + direction)
+                    since = None            # handled: release does nothing
+                elif not down and since is not None:
+                    if not browsing:
+                        player.seek(direction * SEEK_STEP)
+                    since = None
+                side[2], side[3] = down, since
 
             # KEY3: short = backlight (or close list), long = open/close list
             if is_down("GPIO_KEY3_PIN"):
