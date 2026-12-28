@@ -171,15 +171,36 @@ class Player:
 # ----------------------------------------------------------------------------
 # Drawing
 # ----------------------------------------------------------------------------
-def load_font(name, size):
-    try:
-        return ImageFont.truetype(os.path.join(HERE, "Font", name), size)
-    except OSError:
-        return ImageFont.load_default()
+# First font found wins: Comic Sans, then Comic Neue, then DejaVu
+FONT_NAMES = ("Comic_Sans_MS.ttf", "ComicNeue-Bold.otf", "ComicNeue-Bold.ttf",
+              "DejaVuSans-Bold.ttf")
 
-FONT_BIG   = load_font("Font01.ttf", 24)
-FONT_MED   = load_font("Font01.ttf", 18)
-FONT_SMALL = load_font("Font01.ttf", 14)
+
+def find_font():
+    paths = {}
+    for folder in ("/usr/share/fonts", os.path.join(HERE, "Font")):
+        for root, _, files in os.walk(folder):
+            for f in files:
+                paths[f] = os.path.join(root, f)
+    for name in FONT_NAMES + ("Font01.ttf",):
+        if name in paths:
+            return paths[name]
+    return None
+
+
+FONT_PATH = find_font()
+logging.info("Using font: %s", FONT_PATH)
+
+
+def load_font(size):
+    if FONT_PATH:
+        return ImageFont.truetype(FONT_PATH, size)
+    return ImageFont.load_default()
+
+
+FONT_BIG   = load_font(24)
+FONT_MED   = load_font(18)
+FONT_SMALL = load_font(14)
 
 
 def fit(draw, text, font, max_w):

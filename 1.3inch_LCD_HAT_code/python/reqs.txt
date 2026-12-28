@@ -1,4 +1,4 @@
-#   sudo apt install -y mpg123 swig python3-dev liblgpio-dev
+#   sudo apt install -y mpg123 swig python3-dev liblgpio-dev ttf-mscorefonts-installer
 #   python3 -m pip install -r reqs.txt
 
 pillow==13.0.0
