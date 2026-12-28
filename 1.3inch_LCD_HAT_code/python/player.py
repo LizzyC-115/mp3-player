@@ -1,24 +1,26 @@
 #!/usr/bin/env python3
 # -*- coding:utf-8 -*-
 """
-MP3 player for the Waveshare 1.3inch LCD HAT on a Pi Zero W.
+MP3 player for the Waveshare 1.3inch LCD HAT.
 
-Controls (only the buttons that don't clash with the I2S DAC):
-    LEFT   previous track
-    RIGHT  next track
-    PRESS  play / pause
-    UP     volume up   (hold to repeat)
-    KEY3   volume down (hold to repeat)
+Controls:
+    LEFT / RIGHT   previous / next track
+    PRESS          play / pause
+    UP / DOWN      volume (hold to repeat)
+    KEY1           shuffle on / off
+    KEY2           repeat on / off
+    KEY3 short     backlight on / off
+    KEY3 long      song list: UP/DOWN scroll, LEFT/RIGHT page,
+                   PRESS plays, KEY3 closes
 
 Setup:
     sudo apt install mpg123
     mkdir -p ~/Music        # put your .mp3 files here
-Run from the folder that contains ST7789.py, config.py and Font/:
-    python3 player.py
 """
 import os
 import re
 import time
+import random
 import logging
 import threading
 import subprocess
@@ -34,8 +36,10 @@ AUDIO_DEVICE  = "plughw:CARD=Headphones,DEV=0"
 START_VOLUME  = 30          # percent
 VOLUME_STEP   = 5
 BACKLIGHT     = 70          # percent
-MIXER_CONTROL = None        # ALSA control name, e.g. "Digital"; None = auto-detect
-MIXER_CARD    = None        # ALSA card number of the DAC; None = default card
+LONG_PRESS    = 0.8         # seconds to hold KEY3 to open the song list
+LIST_ROWS     = 8           # songs shown per page
+MIXER_CONTROL = None        # ALSA control name; None = auto-detect
+MIXER_CARD    = None        # ALSA card number; None = default card
 HERE          = os.path.dirname(os.path.abspath(__file__))
 
 logging.basicConfig(level=logging.INFO)
@@ -61,8 +65,7 @@ class Player:
         self.volume = volume
         threading.Thread(target=self._reader, daemon=True).start()
 
-        # Prefer the DAC's hardware volume (instant). Fall back to mpg123's
-        # software volume, which lags behind by the length of its buffer.
+        # Prefer hardware volume (instant), else mpg123's software volume
         self._amixer = ["amixer"] + (["-c", str(MIXER_CARD)] if MIXER_CARD is not None else [])
         self.mixer = self._find_mixer()
         self._vol_event = threading.Event()
@@ -89,8 +92,7 @@ class Player:
         return None
 
     def _volume_worker(self):
-        # Applies only the latest requested volume, so holding a button
-        # never queues up a pile of amixer processes.
+        # Applies only the latest requested volume
         while True:
             self._vol_event.wait()
             self._vol_event.clear()
@@ -106,9 +108,6 @@ class Player:
 
     def _reader(self):
         for line in self.proc.stdout:
-            if not line.startswith("@F"):
-                self.log.write(line)
-                self.log.flush()
             if line.startswith("@F"):
                 # @F <frame> <frames_left> <seconds> <seconds_left>
                 p = line.split()
@@ -117,7 +116,10 @@ class Player:
                     self.total = self.elapsed + float(p[4])
                 except (IndexError, ValueError):
                     pass
-            elif line.startswith("@P"):
+                continue
+            self.log.write(line)
+            self.log.flush()
+            if line.startswith("@P"):
                 code = line.split()[1] if len(line.split()) > 1 else ""
                 if code == "2":
                     self.state = "playing"
@@ -200,6 +202,10 @@ def fmt(sec):
     return "%d:%02d" % (sec // 60, sec % 60)
 
 
+def title_of(path):
+    return os.path.splitext(os.path.basename(path))[0]
+
+
 def render(tracks, idx, player):
     img = Image.new("RGB", (240, 240), "BLACK")
     d = ImageDraw.Draw(img)
@@ -214,8 +220,7 @@ def render(tracks, idx, player):
     d.line([(10, 30), (230, 30)], fill=(60, 60, 60), width=1)
 
     # Title (two lines)
-    title = os.path.splitext(os.path.basename(tracks[idx]))[0]
-    for n, line in enumerate(wrap2(d, title, FONT_BIG, 220)):
+    for n, line in enumerate(wrap2(d, title_of(tracks[idx]), FONT_BIG, 220)):
         d.text((10, 42 + n * 30), line, font=FONT_BIG, fill="WHITE")
 
     # State icon
@@ -249,6 +254,22 @@ def render(tracks, idx, player):
     return img
 
 
+def render_list(tracks, sel, playing):
+    img = Image.new("RGB", (240, 240), "BLACK")
+    d = ImageDraw.Draw(img)
+    d.text((10, 6), "Songs  %d / %d" % (sel + 1, len(tracks)), font=FONT_SMALL, fill="GRAY")
+    d.line([(10, 28), (230, 28)], fill=(60, 60, 60), width=1)
+    first = sel // LIST_ROWS * LIST_ROWS
+    for row, i in enumerate(range(first, min(first + LIST_ROWS, len(tracks)))):
+        y = 32 + row * 26
+        if i == sel:
+            d.rectangle((4, y, 236, y + 24), fill=(0, 90, 160))
+        color = (0, 255, 0) if i == playing else "WHITE"
+        d.text((10, y + 3), fit(d, title_of(tracks[i]), FONT_MED, 220),
+               font=FONT_MED, fill=color)
+    return img
+
+
 # ----------------------------------------------------------------------------
 # Main
 # ----------------------------------------------------------------------------
@@ -262,8 +283,6 @@ def find_tracks(folder):
 
 
 def main():
-    import random
-
     tracks = find_tracks(MUSIC_DIR)
     logging.info("Found %d tracks in %s", len(tracks), MUSIC_DIR)
 
@@ -280,7 +299,6 @@ def main():
         "press": "GPIO_KEY_PRESS_PIN",
         "key1":  "GPIO_KEY1_PIN",
         "key2":  "GPIO_KEY2_PIN",
-        "key3":  "GPIO_KEY3_PIN",
     }
 
     def is_down(attr):
@@ -293,19 +311,29 @@ def main():
     shuffle = False
     repeat = False
     screen_on = True
+    browsing = False        # True while the song list is open
+    sel = 0                 # highlighted song in the list
+    key3_since = None       # when KEY3 was pressed down
+    key3_long = False       # long press already handled
 
     def show(force=False):
         nonlocal last_shown
-        key = (idx, player.state, int(player.elapsed), player.volume,
-               int(player.total), shuffle, repeat)
+        if browsing:
+            key = ("list", sel, idx)
+        else:
+            key = (idx, player.state, int(player.elapsed), player.volume,
+                   int(player.total), shuffle, repeat)
         if force or key != last_shown:
             last_shown = key
-            img = render(tracks, idx, player)
-            d = ImageDraw.Draw(img)
-            if shuffle:
-                d.text((140, 8), "SHUF", font=FONT_SMALL, fill=(0, 255, 0))
-            if repeat:
-                d.text((195, 8), "RPT", font=FONT_SMALL, fill=(0, 160, 255))
+            if browsing:
+                img = render_list(tracks, sel, idx)
+            else:
+                img = render(tracks, idx, player)
+                d = ImageDraw.Draw(img)
+                if shuffle:
+                    d.text((140, 8), "SHUF", font=FONT_SMALL, fill=(0, 255, 0))
+                if repeat:
+                    d.text((195, 8), "RPT", font=FONT_SMALL, fill=(0, 160, 255))
             disp.ShowImage(img.rotate(270))
 
     def go(new_idx):
@@ -324,6 +352,11 @@ def main():
                 tracks.sort(key=str.lower)
             idx = tracks.index(current)
 
+    def set_screen(on):
+        nonlocal screen_on
+        screen_on = on
+        disp.bl_DutyCycle(BACKLIGHT if on else 0)
+
     show(force=True)
 
     try:
@@ -334,7 +367,15 @@ def main():
             for name, attr in buttons.items():
                 down = is_down(attr)
                 if down and not prev_down.get(name, False):
-                    if name == "left" and tracks:
+                    if browsing:
+                        if name == "press":
+                            go(sel)
+                            browsing = False
+                        elif name == "left":
+                            sel = max(0, sel - LIST_ROWS)
+                        elif name == "right":
+                            sel = min(len(tracks) - 1, sel + LIST_ROWS)
+                    elif name == "left" and tracks:
                         go(idx - 1)
                     elif name == "right" and tracks:
                         go(idx + 1)
@@ -347,18 +388,39 @@ def main():
                         toggle_shuffle()
                     elif name == "key2":
                         repeat = not repeat
-                    elif name == "key3":
-                        screen_on = not screen_on
-                        disp.bl_DutyCycle(BACKLIGHT if screen_on else 0)
                 prev_down[name] = down
 
-            # Volume repeats while held
+            # KEY3: short = backlight (or close list), long = open/close list
+            if is_down("GPIO_KEY3_PIN"):
+                if key3_since is None:
+                    key3_since = now
+                    key3_long = False
+                elif not key3_long and now - key3_since >= LONG_PRESS:
+                    key3_long = True
+                    if tracks:
+                        browsing = not browsing
+                        sel = idx
+                        set_screen(True)
+            elif key3_since is not None:
+                if not key3_long:
+                    if browsing:
+                        browsing = False
+                    else:
+                        set_screen(not screen_on)
+                key3_since = None
+
+            # Up/Down repeat while held: scroll the list, or change volume
             if now - last_vol_time > 0.15:
+                step = 0
                 if is_down("GPIO_KEY_UP_PIN"):
-                    player.set_volume(player.volume + VOLUME_STEP)
-                    last_vol_time = now
+                    step = 1
                 elif is_down("GPIO_KEY_DOWN_PIN"):
-                    player.set_volume(player.volume - VOLUME_STEP)
+                    step = -1
+                if step:
+                    if browsing:
+                        sel = (sel - step) % len(tracks)
+                    else:
+                        player.set_volume(player.volume + step * VOLUME_STEP)
                     last_vol_time = now
 
             if player.ended and tracks:

@@ -7,13 +7,14 @@ Hardware:
 
 OR
 
-- Raspberry Pi 3 B+
+- Raspberry Pi 3 B+ (3 B+ model comes with headphone jack built-in)
+- 1.3 in. LCD HAT for Raspberry Pi
 
 Software:
 - Based on demo code from
 
 
 Notes:
-- Make sure to enabe SPI in rasp-config
+- Make sure to enable SPI in rasp-config
 - Install packages in reqs.txt
 

@@ -1,0 +1,8 @@
+#   sudo apt install -y mpg123 swig python3-dev liblgpio-dev
+#   python3 -m pip install -r reqs.txt
+
+pillow==13.0.0
+numpy==2.5.5
+spidev==3.8
+gpiozero==2.0.1.post3
+lgpio==0.2.2.0
